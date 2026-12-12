@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Araba Kontrol</title>
+<style>
+  * { box-sizing: border-box; margin: 0; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+  body { background: #0f1117; color: #eceff5; font-family: system-ui, sans-serif; min-height: 100dvh; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+  header { background: #1a1e28; border-radius: 14px; padding: 12px 16px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+  h1 { font-size: 22px; }
+  #durum { color: #828ca0; font-size: 18px; }
+  button { background: #2a303f; color: inherit; border: 0; border-radius: 14px; font: 600 18px system-ui, sans-serif; touch-action: none; }
+  #baglan { padding: 12px 20px; background: #388bfd; }
+  #baglan.bagli { background: #2ecc71; color: #0f1117; }
+  main { flex: 1; display: flex; flex-wrap: wrap; gap: 24px; align-items: center; justify-content: space-around; }
+  #yonler { display: grid; grid-template-columns: repeat(3, min(27vw, 130px)); grid-auto-rows: min(24vw, 115px); gap: 10px; }
+  #yonler button { font-size: 40px; }
+  #ileri { grid-area: 1 / 2; } #sol { grid-area: 2 / 1; } #geri { grid-area: 2 / 2; } #sag { grid-area: 2 / 3; }
+  #ozel { display: grid; grid-template-columns: repeat(2, min(40vw, 160px)); grid-auto-rows: 100px; gap: 10px; }
+  button.acik { background: #388bfd; }
+  #ozel button.acik { background: #ff9f43; color: #0f1117; }
+  #hizlar { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; }
+  #hizlar button { height: 52px; padding: 0; }
+  .uyari { color: #ff9f43; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Araba Kontrol</h1>
+  <span id="durum">Bağlı değil</span>
+  <button id="baglan">Bağlan</button>
+</header>
+<p class="uyari" id="uyari" hidden></p>
+<main>
+  <div id="yonler">
+    <button id="ileri">▲</button>
+    <button id="sol">◀</button>
+    <button id="geri">▼</button>
+    <button id="sag">▶</button>
+  </div>
+  <div id="ozel">
+    <button id="korna">Korna</button>
+    <button id="turbo">Turbo</button>
+    <button id="kaydet">Kaydet</button>
+    <button id="oynat">Yolu tekrarla</button>
+  </div>
+</main>
+<div id="hizlar"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const AD = { F: "İleri", B: "Geri", L: "Sola dön", R: "Sağa dön", G: "İleri sol",
+             I: "İleri sağ", H: "Geri sol", J: "Geri sağ", S: "Duruyor" };
+let port = null, yazici = null;
+let hiz = 7, gonderilenHiz = null, korna = false, sonKomut = null, sonGonderim = 0;
+let kayit = [], kaydediyor = false, oynatiyor = false, kayitBasi = 0, kayitSuresi = 0, oynatmaBasi = 0;
+
+// basili tutulan tuslar (ayni anda birden fazla parmak)
+const basili = {};
+for (const id of ["ileri", "geri", "sol", "sag", "korna", "turbo"]) {
+  const tus = $(id), parmaklar = basili[id] = new Set();
+  tus.addEventListener("pointerdown", e => { tus.setPointerCapture(e.pointerId); parmaklar.add(e.pointerId); guncelle(); });
+  for (const olay of ["pointerup", "pointercancel", "lostpointercapture"])
+    tus.addEventListener(olay, e => { parmaklar.delete(e.pointerId); guncelle(); });
+}
+document.addEventListener("contextmenu", e => e.preventDefault());
+
+for (let i = 1; i <= 10; i++) {
+  const b = document.createElement("button");
+  b.textContent = i === 10 ? "q" : i;
+  b.onclick = () => { hiz = i; guncelle(); };
+  $("hizlar").append(b);
+}
+
+function kayitDegistir() {
+  if (kaydediyor) { kaydediyor = false; kayitSuresi = performance.now() - kayitBasi; }
+  else { kaydediyor = true; oynatiyor = false; kayit = []; kayitSuresi = 0; kayitBasi = performance.now(); }
+  guncelle();
+}
+$("kaydet").onclick = kayitDegistir;
+$("oynat").onclick = () => {
+  if (oynatiyor) oynatiyor = false;
+  else {
+    if (kaydediyor) kayitDegistir();
+    if (kayit.length) { oynatiyor = true; oynatmaBasi = performance.now(); }
+  }
+  guncelle();
+};
+
+function komutBul() {
+  const [i, g, l, r] = ["ileri", "geri", "sol", "sag"].map(id => basili[id].size > 0);
+  if (i && !g) return l && !r ? "G" : r && !l ? "I" : "F";
+  if (g && !i) return l && !r ? "H" : r && !l ? "J" : "B";
+  return l && !r ? "L" : r && !l ? "R" : "S";
+}
+
+function gonder(harf) {
+  if (!yazici) return;
+  yazici.write(new TextEncoder().encode(harf)).catch(() => kopar("Bağlantı koptu"));
+}
+
+function guncelle() {
+  const simdi = performance.now();
+  const turbo = basili.turbo.size > 0;
+  let komut = komutBul(), seviye = turbo ? 10 : hiz;
+
+  if (oynatiyor) {
+    const gecen = simdi - oynatmaBasi;
+    if (komut !== "S" || gecen >= kayitSuresi) oynatiyor = false;
+    else for (const [zaman, k, s] of kayit) {
+      if (zaman > gecen) break;
+      komut = k; seviye = s;
+    }
+  } else if (kaydediyor) {
+    const son = kayit[kayit.length - 1];
+    if (!son || son[1] !== komut || son[2] !== seviye) kayit.push([simdi - kayitBasi, komut, seviye]);
+  }
+
+  if (yazici) {
+    if (seviye !== gonderilenHiz) { gonder(seviye === 10 ? "q" : String(seviye)); gonderilenHiz = seviye; }
+    const yeniKorna = basili.korna.size > 0;
+    if (yeniKorna !== korna) { korna = yeniKorna; gonder(korna ? "V" : "v"); }
+    // degisince hemen, degismese de 100 ms'de bir
+    if (komut !== sonKomut || simdi - sonGonderim >= 100) { gonder(komut); sonKomut = komut; sonGonderim = simdi; }
+    $("durum").textContent = AD[komut];
+  }
+
+  $("ileri").classList.toggle("acik", "FGI".includes(komut));
+  $("geri").classList.toggle("acik", "BHJ".includes(komut));
+  $("sol").classList.toggle("acik", "LGH".includes(komut));
+  $("sag").classList.toggle("acik", "RIJ".includes(komut));
+  $("korna").classList.toggle("acik", basili.korna.size > 0);
+  $("turbo").classList.toggle("acik", turbo);
+  $("kaydet").classList.toggle("acik", kaydediyor);
+  $("kaydet").textContent = kaydediyor ? "Bitir" : "Kaydet";
+  $("oynat").classList.toggle("acik", oynatiyor);
+  $("oynat").textContent = oynatiyor ? "Durdur" : "Yolu tekrarla";
+  [...$("hizlar").children].forEach((b, n) => b.classList.toggle("acik", n < seviye));
+}
+
+async function kopar(mesaj) {
+  const eskiPort = port, eskiYazici = yazici;
+  port = yazici = null;
+  oynatiyor = false;
+  $("durum").textContent = mesaj;
+  $("baglan").textContent = "Bağlan";
+  $("baglan").classList.remove("bagli");
+  try { eskiYazici?.releaseLock(); await eskiPort?.close(); } catch {}
+}
+
+$("baglan").onclick = async () => {
+  if (port) { gonder("S"); gonder("v"); return kopar("Bağlı değil"); }
+  try {
+    const secilen = await navigator.serial.requestPort();
+    await secilen.open({ baudRate: 9600 });
+    port = secilen;
+    yazici = port.writable.getWriter();
+    gonderilenHiz = sonKomut = null;
+    korna = false;
+    $("baglan").textContent = "Bağlantıyı kes";
+    $("baglan").classList.add("bagli");
+    guncelle();
+  } catch (hata) {
+    kopar("Bağlanılamadı: " + hata.message);
+  }
+};
+
+// uygulamadan cikinca arabayi durdur
+function herSeyiBirak() {
+  Object.values(basili).forEach(s => s.clear());
+  oynatiyor = false;
+  guncelle();
+}
+window.addEventListener("blur", herSeyiBirak);
+document.addEventListener("visibilitychange", () => { if (document.hidden) herSeyiBirak(); });
+
+if (!("serial" in navigator)) {
+  $("uyari").hidden = false;
+  $("uyari").textContent = "Bu tarayıcı desteklemiyor. Android'de güncel Chrome ile https adresinden açın.";
+  $("baglan").disabled = true;
+}
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready)
+    .then(() => { if (!port) $("durum").textContent = "İnternetsiz kullanıma hazır"; })
+    .catch(() => {});
+}
+setInterval(guncelle, 20);
+guncelle();
+</script>
+</body>
+</html>
